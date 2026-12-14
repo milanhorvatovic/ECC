@@ -11,31 +11,6 @@ pub(super) async fn launch(
     repo_root: &Path,
     runner_program: &Path,
 ) -> Result<TemplateLaunchOutcome> {
-    let ready = template
-        .steps
-        .iter()
-        .filter(|step| step.after.is_empty())
-        .count();
-    let live = db
-        .list_sessions()?
-        .iter()
-        .filter(|session| {
-            matches!(
-                session.state,
-                SessionState::Pending
-                    | SessionState::Running
-                    | SessionState::Idle
-                    | SessionState::Stale
-            )
-        })
-        .count();
-    let available = cfg.max_parallel_sessions.saturating_sub(live);
-    if ready > available {
-        anyhow::bail!(
-            "template {} requires {ready} session slots but only {available} available",
-            template.template_name
-        );
-    }
     let launch_id = uuid::Uuid::new_v4().to_string();
     let mut steps = Vec::new();
     for step in &template.steps {
@@ -107,8 +82,12 @@ pub(super) async fn launch(
         steps[index].after = after;
         steps[index].anchor_id = anchor.clone();
     }
-    db.insert_template_steps(&steps)?;
-    activate_with_runner(db, cfg, runner_program).await?;
+    db.insert_template_launch(cfg, &template.template_name, &steps)?;
+    for step in steps.iter().filter(|step| step.after.is_empty()) {
+        if let Err(error) = dispatch_pending_step(db, cfg, runner_program, step).await {
+            handle_activation_error(db, step, &error)?;
+        }
+    }
     Ok(TemplateLaunchOutcome {
         template_name: template.template_name.clone(),
         step_count: steps.len(),
@@ -140,13 +119,30 @@ pub(super) async fn activate_with_runner(
         match result {
             Ok(true) => started.push(step.session.id.clone()),
             Ok(false) => {}
-            Err(error) => {
-                let reason = format!("step {:?} could not start: {error:#}", step.name);
-                db.block_template_step(&step.session.id, &reason)?;
-            }
+            Err(error) => handle_activation_error(db, &step, &error)?,
         }
     }
     Ok(started)
+}
+
+fn handle_activation_error(
+    db: &StateStore,
+    step: &TemplateStep,
+    error: &anyhow::Error,
+) -> Result<()> {
+    use rusqlite::{Error, ErrorCode};
+
+    if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<Error>(),
+            Some(Error::SqliteFailure(failure, _))
+                if matches!(failure.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        )
+    }) {
+        return Ok(());
+    }
+    let reason = format!("step {:?} could not start: {error:#}", step.name);
+    db.block_template_step(&step.session.id, &reason)
 }
 
 async fn activate_step(
@@ -156,8 +152,18 @@ async fn activate_step(
     step: &TemplateStep,
 ) -> Result<bool> {
     let claimed = db.claim_ready_template_step(cfg, &step.session.id)?;
+    dispatch_pending_step(db, cfg, runner, step).await?;
+    Ok(claimed)
+}
+
+async fn dispatch_pending_step(
+    db: &StateStore,
+    cfg: &Config,
+    runner: &Path,
+    step: &TemplateStep,
+) -> Result<()> {
     let Some(session) = db.get_session(&step.session.id)? else {
-        return Ok(claimed);
+        return Ok(());
     };
     if session.state != SessionState::Pending
         || db.template_blocked_reason(&session.id)?.is_some()
@@ -166,7 +172,7 @@ async fn activate_step(
             && session.worktree.is_none()
             && attached_worktree_count(db)? >= cfg.max_parallel_worktrees)
     {
-        return Ok(claimed);
+        return Ok(());
     }
     // Runners arbitrate in SQLite before starting a harness. A Pending row
     // can be redelivered after a daemon crash without duplicating agent work.
@@ -177,8 +183,7 @@ async fn activate_step(
         &session.working_dir,
         runner,
     )
-    .await?;
-    Ok(claimed)
+    .await
 }
 
 pub(super) fn prepare_runtime(db: &StateStore, cfg: &Config, step: &TemplateStep) -> Result<bool> {
@@ -190,14 +195,19 @@ pub(super) fn prepare_runtime(db: &StateStore, cfg: &Config, step: &TemplateStep
         let session = db
             .get_session(id)?
             .context("template session disappeared")?;
-        let pin = db.session_account_pin(id)?;
-        if !db.assign_session_account(
-            cfg,
-            id,
-            &session.agent_type,
-            pin.as_deref(),
-            step.use_worktree,
-        )? {
+        let stored_pin = db.session_account_pin(id)?;
+        let pin = stored_pin.as_deref().or(cfg.requested_account.as_deref());
+        let assignment = db.session_account(id)?;
+        let harness = HarnessKind::canonical_agent_type(&session.agent_type);
+        let valid_assignment = assignment.as_deref().is_some_and(|name| {
+            pin.is_none_or(|pin| pin == name)
+                && cfg.accounts.get(name).is_some_and(|account| {
+                    HarnessKind::canonical_agent_type(&account.harness) == harness
+                })
+        });
+        if !valid_assignment
+            && !db.assign_session_account(cfg, id, &session.agent_type, pin, step.use_worktree)?
+        {
             db.release_template_runtime(id)?;
             return Ok(false);
         }

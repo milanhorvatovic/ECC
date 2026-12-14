@@ -80,6 +80,11 @@ pub(crate) struct TemplateStep {
 }
 
 impl StateStore {
+    #[cfg(test)]
+    pub(crate) fn set_test_busy_handler(&self, handler: fn(i32) -> bool) -> Result<()> {
+        Ok(self.conn.busy_handler(Some(handler))?)
+    }
+
     pub(super) fn ensure_template_step_schema(&self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -230,11 +235,24 @@ impl StateStore {
         Ok(())
     }
 
-    pub(crate) fn insert_template_steps(&self, steps: &[TemplateStep]) -> Result<()> {
+    pub(crate) fn insert_template_launch(
+        &self,
+        cfg: &Config,
+        template_name: &str,
+        steps: &[TemplateStep],
+    ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let roots = steps.iter().filter(|step| step.after.is_empty());
+        let ready = roots.clone().count();
+        let available = Self::available_template_session_slots(&tx, cfg)?;
+        if ready > available {
+            anyhow::bail!(
+                "template {template_name} requires {ready} session slots but only {available} available"
+            );
+        }
         for step in steps {
             if !steps.iter().any(|candidate| candidate.session.id == step.anchor_id) {
                 let exists: bool = tx.query_row(
@@ -249,16 +267,25 @@ impl StateStore {
             }
         }
         for (position, step) in steps.iter().enumerate() {
+            let phase = if step.after.is_empty() {
+                "queued"
+            } else {
+                "waiting"
+            };
             tx.execute(
-                "INSERT INTO template_steps (session_id, launch_id, position, definition)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO template_steps (session_id, launch_id, position, definition, phase)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     step.session.id,
                     step.launch_id,
                     position as i64,
-                    serde_json::to_string(step)?
+                    serde_json::to_string(step)?,
+                    phase,
                 ],
             )?;
+        }
+        for root in roots {
+            self.insert_template_session(&tx, root, &root.session)?;
         }
         tx.commit()?;
         Ok(())
@@ -426,12 +453,7 @@ impl StateStore {
                 return Ok(false);
             }
         }
-        let live: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE state IN ('pending', 'running', 'idle', 'stale')",
-            [],
-            |row| row.get(0),
-        )?;
-        if live as usize >= cfg.max_parallel_sessions {
+        if Self::available_template_session_slots(&tx, cfg)? == 0 {
             return Ok(false);
         }
         let claimed = tx.execute(
@@ -446,8 +468,31 @@ impl StateStore {
             task: self.template_task_with_results(cfg, &step)?,
             ..step.session.clone()
         };
-        // Claim and session creation commit together, leaving a recoverable Pending row.
-        self.insert_session(&session)?;
+        self.insert_template_session(&tx, &step, &session)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn available_template_session_slots(
+        tx: &rusqlite::Transaction<'_>,
+        cfg: &Config,
+    ) -> Result<usize> {
+        let live: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE state IN ('pending', 'running', 'idle', 'stale')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(cfg.max_parallel_sessions.saturating_sub(live as usize))
+    }
+
+    fn insert_template_session(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        step: &TemplateStep,
+        session: &Session,
+    ) -> Result<()> {
+        let id = &session.id;
+        self.insert_session(session)?;
         if let Some(profile) = &step.profile {
             self.upsert_session_profile(id, profile)?;
         }
@@ -455,7 +500,7 @@ impl StateStore {
             "UPDATE sessions SET account_pin = ?2 WHERE id = ?1",
             rusqlite::params![id, step.account_pin],
         )?;
-        if step.anchor_id != id {
+        if &step.anchor_id != id {
             let parent = self
                 .get_session(&step.anchor_id)?
                 .context("template anchor session is missing")?;
@@ -467,8 +512,7 @@ impl StateStore {
                 &format!("template {} | {}", step.template_name, step.name),
             )?;
         }
-        tx.commit()?;
-        Ok(true)
+        Ok(())
     }
 
     fn template_task_with_results(&self, cfg: &Config, step: &TemplateStep) -> Result<String> {
@@ -559,7 +603,16 @@ pub(crate) fn redacted_template_results(
     let mut passed = String::new();
     for (name, text, ring_truncated) in results {
         let text = redact_result_body(text, values)?;
-        let text = redact_result_body(&text.replace('\0', "\\0"), values)?;
+        let mut escaped = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '\0' => escaped.push_str("\\0"),
+                '\n' | '\t' => escaped.push(ch),
+                ch if ch.is_control() => escaped.extend(ch.escape_default()),
+                ch => escaped.push(ch),
+            }
+        }
+        let text = redact_result_body(&escaped, values)?;
         let mut start = text.len().saturating_sub(TEMPLATE_RESULT_MAX_BYTES);
         while !text.is_char_boundary(start) {
             start += 1;

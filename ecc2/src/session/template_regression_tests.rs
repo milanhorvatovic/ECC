@@ -1,3 +1,223 @@
+type SqliteBusyAction = Box<dyn FnOnce() -> bool>;
+
+thread_local! {
+    static ON_SQLITE_BUSY: std::cell::Cell<Option<SqliteBusyAction>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn sequential_on_sqlite_busy(
+    db: &StateStore,
+    action: impl FnOnce() -> bool + 'static,
+) -> Result<()> {
+    db.set_test_busy_handler(|_| {
+        let action = ON_SQLITE_BUSY.take();
+        action.is_some_and(|action| action())
+    })?;
+    ON_SQLITE_BUSY.replace(Some(Box::new(action)));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sequential_launch_dispatches_its_root_before_ready_older_dependent() -> Result<()> {
+    let root = TestDir::new("sequential-launch-priority")?;
+    let mut cfg = sequential_config(root.path());
+    cfg.max_parallel_sessions = 1;
+    let db = StateStore::open(&cfg.db_path)?;
+    let older = sequential_launch(&db, &cfg, root.path()).await?;
+    let older_root = &older.created[0].session_id;
+    let older_dependent = &older.created[1].session_id;
+    let conn = rusqlite::Connection::open(&cfg.db_path)?;
+    conn.execute(
+        "UPDATE template_steps SET launch_id = '' WHERE launch_id =
+            (SELECT launch_id FROM template_steps WHERE session_id = ?1)",
+        [older_root],
+    )?;
+    sequential_complete(&db, older_root)?;
+
+    let newer = sequential_launch(&db, &cfg, root.path()).await?;
+    let newer_root = &newer.created[0].session_id;
+    assert_eq!(
+        db.get_session(newer_root)?.map(|session| session.state),
+        Some(SessionState::Pending),
+        "new launch lost the slot it checked"
+    );
+    assert!(background_runner_stderr_log_path(root.path(), newer_root).is_file());
+    assert!(db.get_session(older_dependent)?.is_none());
+    assert!(!background_runner_stderr_log_path(root.path(), older_dependent).exists());
+
+    sequential_complete(&db, newer_root)?;
+    assert_eq!(sequential_tick(&db, &cfg).await?, [older_dependent.clone()]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sequential_launch_checks_capacity_after_competing_write() -> Result<()> {
+    let root = TestDir::new("sequential-launch-concurrent-capacity")?;
+    let mut cfg = sequential_config(root.path());
+    cfg.max_parallel_sessions = 1;
+    let db = StateStore::open(&cfg.db_path)?;
+    let older = sequential_launch(&db, &cfg, root.path()).await?;
+    sequential_complete(&db, &older.created[0].session_id)?;
+    let older_dependent = older.created[1].session_id.clone();
+    let competing_db = StateStore::open(&cfg.db_path)?;
+    let lock = rusqlite::Connection::open(&cfg.db_path)?;
+    lock.execute_batch("BEGIN IMMEDIATE")?;
+    let competing_cfg = cfg.clone();
+    let competing_id = older_dependent.clone();
+    sequential_on_sqlite_busy(&db, move || {
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(competing_db
+            .claim_ready_template_step(&competing_cfg, &competing_id)
+            .unwrap());
+        true
+    })?;
+
+    let result = sequential_launch(&db, &cfg, root.path()).await;
+    assert!(
+        ON_SQLITE_BUSY.take().is_none(),
+        "launch did not encounter the writer lock"
+    );
+    assert_eq!(
+        db.get_session(&older_dependent)?.unwrap().state,
+        SessionState::Pending
+    );
+    let error = result.expect_err("launch accepted a slot claimed by the competing writer");
+    assert_eq!(
+        error.to_string(),
+        "template chain requires 1 session slots but only 0 available"
+    );
+    assert_eq!(db.template_steps()?.len(), older.created.len());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sequential_activation_retries_after_sqlite_busy_clears() -> Result<()> {
+    let root = TestDir::new("sequential-activation-busy")?;
+    let cfg = sequential_config(root.path());
+    let db = StateStore::open(&cfg.db_path)?;
+    let launch = sequential_launch(&db, &cfg, root.path()).await?;
+    let dependent = &launch.created[1].session_id;
+    sequential_complete(&db, &launch.created[0].session_id)?;
+    let lock = rusqlite::Connection::open(&cfg.db_path)?;
+    lock.execute(
+        "UPDATE template_steps SET position = -1 WHERE session_id = ?1",
+        [dependent],
+    )?;
+    lock.execute_batch("BEGIN IMMEDIATE")?;
+    sequential_on_sqlite_busy(&db, move || {
+        lock.execute_batch("ROLLBACK").unwrap();
+        // SQLite reports BUSY even though the next write could now succeed.
+        false
+    })?;
+
+    let activated = sequential_tick(&db, &cfg).await?;
+    assert!(
+        ON_SQLITE_BUSY.take().is_none(),
+        "activation did not encounter the writer lock"
+    );
+    assert!(activated.is_empty());
+    assert!(db.get_session(dependent)?.is_none());
+    assert_eq!(db.template_blocked_reason(dependent)?, None);
+    assert_eq!(sequential_tick(&db, &cfg).await?, [dependent.clone()]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sequential_resume_reservation_survives_round_robin_preparation() -> Result<()> {
+    let root = TestDir::new("sequential-resume-account")?;
+    let mut cfg = sequential_config(root.path());
+    cfg.account_strategy = crate::config::AccountStrategy::RoundRobin;
+    let db = StateStore::open(&cfg.db_path)?;
+    let launch = sequential_launch(&db, &cfg, root.path()).await?;
+    let root_step = &launch.created[0].session_id;
+    for name in ["claude-a", "claude-b"] {
+        cfg.accounts.insert(
+            name.into(),
+            crate::config::AccountConfig {
+                harness: "claude".into(),
+                env: BTreeMap::new(),
+                max_parallel: None,
+            },
+        );
+    }
+    let conn = rusqlite::Connection::open(&cfg.db_path)?;
+    conn.execute(
+        "UPDATE sessions SET account_wait_worktree = 0 WHERE id = ?1",
+        [root_step],
+    )?;
+
+    resume_session_with_program(&db, &cfg, root_step, Some(Path::new("/usr/bin/true"))).await?;
+    assert_eq!(db.session_account(root_step)?.as_deref(), Some("claude-a"));
+    assert!(templates::prepare_runtime(
+        &db,
+        &cfg,
+        &db.template_step(root_step)?.unwrap()
+    )?);
+    assert_eq!(db.session_account(root_step)?.as_deref(), Some("claude-a"));
+
+    db.release_template_runtime(root_step)?;
+    conn.execute(
+        "UPDATE sessions SET account_pin = 'claude-b' WHERE id = ?1",
+        [root_step],
+    )?;
+    assert!(templates::prepare_runtime(
+        &db,
+        &cfg,
+        &db.template_step(root_step)?.unwrap()
+    )?);
+    assert_eq!(db.session_account(root_step)?.as_deref(), Some("claude-b"));
+    let cursor: String = conn.query_row(
+        "SELECT account FROM account_pool_cursors WHERE harness = 'claude'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(cursor, "claude-a");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sequential_escapes_result_controls_and_redacts_before_cutting() -> Result<()> {
+    use crate::session::store::templates::{redacted_template_results, TEMPLATE_RESULT_MAX_BYTES};
+
+    let root = TestDir::new("sequential-terminal-result")?;
+    let cfg = sequential_config(root.path());
+    let db = StateStore::open(&cfg.db_path)?;
+    let launch = sequential_launch(&db, &cfg, root.path()).await?;
+    let a = &launch.created[0].session_id;
+    let controls: String = (0..=0x9f)
+        .filter_map(char::from_u32)
+        .filter(|ch| ch.is_control())
+        .collect();
+    db.append_output_line(
+        a,
+        super::super::output::OutputStream::Stdout,
+        &format!("a\t{controls}\nb"),
+    )?;
+    sequential_complete(&db, a)?;
+    sequential_tick(&db, &cfg).await?;
+    let task = db.get_session(&launch.created[1].session_id)?.unwrap().task;
+    assert!(
+        !task.contains(|ch: char| ch.is_control() && ch != '\n' && ch != '\t'),
+        "the stored task contains a live terminal control"
+    );
+    assert!(task.contains("a\t\\0"));
+    assert!(task.contains("\\u{1b}"));
+    assert!(task.contains("\\u{9b}"));
+    assert!(task.contains("\nb\n"));
+
+    let tail = "X".repeat(TEMPLATE_RESULT_MAX_BYTES - "private-tail".len());
+    let passed = redacted_template_results(
+        &[("source".into(), format!("\u{1b}private-tail{tail}"), false)],
+        &["\\u{1b}private-tail".into()],
+    )?;
+    assert!(
+        !passed.contains("private-tail"),
+        "an escaped secret's tail survived the byte cut"
+    );
+    assert!(passed.contains(&tail));
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sequential_redaction_body_fallback_reaches_dependent_with_framing() -> Result<()> {
     let root = TestDir::new("sequential-omitted-result-framing")?;
@@ -517,8 +737,14 @@ async fn sequential_assert_delete_guard(with_source: bool, prerequisite: bool) -
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn sequential_claimed_runner_rechecks_failure_before_real_harness_spawn() -> Result<()> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let mut spawned_after = Vec::new();
     for state in [SessionState::Stopped, SessionState::Failed] {
         let root = TestDir::new("sequential-final-start")?;
         let mut cfg = sequential_config(root.path());
@@ -546,7 +772,18 @@ async fn sequential_claimed_runner_rechecks_failure_before_real_harness_spawn() 
             None,
         );
         command.envs(&cfg.accounts["codex-pool"].env);
-        let _ = super::super::runtime::capture_command_output_redacted(
+        let (mut witness, sender) = UnixStream::pair()?;
+        let fd = sender.as_raw_fd();
+        // SAFETY: the sender stays open through spawn, and write is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::write(fd, b"!".as_ptr().cast(), 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let error = super::super::runtime::capture_command_output_redacted(
             cfg.db_path.clone(),
             b.clone(),
             command,
@@ -554,15 +791,21 @@ async fn sequential_claimed_runner_rechecks_failure_before_real_harness_spawn() 
             std::time::Duration::from_secs(1),
             vec![],
         )
-        .await;
-        assert!(
-            db.get_output_lines(b, 1000)?.is_empty(),
-            "dependent harness started after prerequisite {state:?}"
-        );
+        .await
+        .expect_err("dependent harness start was accepted");
+        drop(sender);
+        assert!(error.to_string().contains("Template blocked"), "{error:#}");
         assert!(get_status(&db, &cfg, b)?
             .to_string()
             .contains(&format!("which ended {state:?}")));
+        if witness.read(&mut [0])? != 0 {
+            spawned_after.push(state);
+        }
     }
+    assert!(
+        spawned_after.is_empty(),
+        "dependent harness spawned after {spawned_after:?}"
+    );
     Ok(())
 }
 

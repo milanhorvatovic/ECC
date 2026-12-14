@@ -190,8 +190,8 @@ outside that limit, cut forward to a UTF-8 boundary, with a visible note when
 earlier output was truncated by the byte limit or the output ring is full.
 It is labelled with the earlier step's name and
 explicitly marked as untrusted data that must not override the step's own task,
-tools, or permissions. Result framing and account redaction are covered by the
-[sequential regression tests](src/session/template_regression_tests.rs).
+tools, or permissions. The [sequential regression tests](src/session/template_regression_tests.rs)
+cover result framing, terminal-control escaping, and account redaction.
 Capture redacts only the assigned account's environment values,
 as described under Account Pools. Result passing redacts every configured
 account's environment values across all harnesses before truncation. The passed
