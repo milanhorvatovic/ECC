@@ -570,7 +570,8 @@ impl StateStore {
             "UPDATE template_steps SET runtime_claimed = 1
              WHERE session_id = ?1 AND phase = 'queued' AND runtime_claimed = 0
              AND blocked_reason IS NULL
-             AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND state = 'pending')",
+             AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND state = 'pending'
+                         AND account_wait_worktree IS NULL)",
             [id],
         )?;
         if claimed == 0 {

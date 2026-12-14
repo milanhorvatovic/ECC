@@ -104,6 +104,53 @@ fn sequential_complete(db: &StateStore, id: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sequential_account_wait_rejects_late_runner_until_resume() -> Result<()> {
+    let root = TestDir::new("sequential-account-wait-late-runner")?;
+    let mut cfg = sequential_config(root.path());
+    sequential_fake_harnesses(&mut cfg, root.path())?;
+    let starts = root.path().join("harness-starts");
+    fs::write(
+        root.path().join("claude.sh"),
+        "#!/bin/sh\nprintf 'started\\n' >> \"${0%/*}/harness-starts\"\n",
+    )?;
+    let db = StateStore::open(&cfg.db_path)?;
+    let occupant = build_session("occupant", SessionState::Pending, Utc::now());
+    db.insert_session(&occupant)?;
+    assert!(db.assign_session_account(&cfg, &occupant.id, "claude", None, false)?);
+    let launch = sequential_launch(&db, &cfg, root.path()).await?;
+    let step = &launch.created[0].session_id;
+
+    sequential_run(&cfg, step, root.path()).await?;
+    assert_eq!(db.account_wait_worktree(step)?, Some(false));
+    assert_eq!(db.get_session(step)?.unwrap().state, SessionState::Pending);
+    assert!(!starts.exists());
+    sequential_complete(&db, &occupant.id)?;
+
+    // Deliver the second runner directly because it already passed the dispatch check.
+    sequential_run(&cfg, step, root.path()).await?;
+    assert!(
+        !starts.exists(),
+        "late runner started a harness before resume"
+    );
+    assert_eq!(db.account_wait_worktree(step)?, Some(false));
+    assert_eq!(db.session_account(step)?, None);
+    let waiting = db.get_session(step)?.unwrap();
+    assert_eq!(waiting.state, SessionState::Pending);
+    assert_eq!(waiting.pid, None);
+
+    resume_session_with_program(&db, &cfg, step, Some(Path::new("/usr/bin/true"))).await?;
+    sequential_run(&cfg, step, root.path()).await?;
+    assert_eq!(db.account_wait_worktree(step)?, None);
+    assert_eq!(db.session_account(step)?.as_deref(), Some("claude-pool"));
+    assert_eq!(
+        db.get_session(step)?.unwrap().state,
+        SessionState::Completed
+    );
+    assert_eq!(fs::read_to_string(starts)?, "started\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn sequential_no_after_queues_every_step_at_once() -> Result<()> {
     let root = TestDir::new("sequential-parallel-parity")?;
     let mut cfg = sequential_config(root.path());
