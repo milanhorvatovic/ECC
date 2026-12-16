@@ -46,7 +46,12 @@ jobs:
           - { os: windows-latest, node: '22.x', pm: yarn, scope: pm }
           - { os: macos-latest, node: '22.x', pm: pnpm, scope: pm }
           - { os: macos-latest, node: '22.x', pm: yarn, scope: pm }
-          - { os: macos-latest, node: '22.x', pm: bun, scope: pm }
+          # Bun runs on the Intel macOS 26 image. macos-latest is the arm64 macOS
+          # 26 image, whose hosted capacity repeatedly left this lane without a
+          # runner until GitHub cancelled it; the Intel image runs the same OS
+          # from a separate pool, and the pm suites test package-manager
+          # detection, not the CPU architecture.
+          - { os: macos-26-intel, node: '22.x', pm: bun, scope: pm }
 
     steps:
       - name: Checkout
