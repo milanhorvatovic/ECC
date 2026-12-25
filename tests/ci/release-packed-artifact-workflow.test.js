@@ -645,8 +645,42 @@ test('pull-request CI packs once and exports the exact installer artifact identi
   assert.match(pack, /name:\s*ecc-ci-installer-artifact/);
 });
 
-test('pull-request CI runs the same packed installer on Linux, macOS, and Windows', () => {
+// Evaluates the one expression shape the CI matrices use to vary by event:
+// github.event_name == '<event>' && '<then>' || '<else>'.
+function evaluateEventExpression(expression, eventName) {
+  const match = /^\$\{\{\s*github\.event_name == '([^']+)' && '([^']+)' \|\| '([^']+)'\s*\}\}$/.exec(expression);
+  assert.ok(match, `unsupported matrix expression: ${expression}`);
+  return eventName === match[1] ? match[2] : match[3];
+}
+
+function packedInstallPlatforms(workflow, eventName) {
+  const matrix = workflow.jobs['packed-install-lifecycle'].strategy.matrix;
+  const excluded = (matrix.exclude || []).map(entry => evaluateEventExpression(entry.os, eventName));
+  return matrix.os.filter(os => !excluded.includes(os));
+}
+
+// Models the lane-selection step: pull requests filter the macOS lanes out,
+// every other event keeps the whole list.
+function selectedTestLanes(workflow, eventName) {
+  const step = workflow.jobs.lanes.steps.find(candidate => candidate.id === 'select');
+  assert.strictEqual(step.env.EVENT_NAME, '${{ github.event_name }}');
+  const script = /^if \[ "\$EVENT_NAME" = "([a-z_]+)" \]; then\n\s*filter='map\(select\(\.os \| test\("\^([a-z]+)"\) \| not\)\)'\nelse\n\s*filter='\.'\nfi\n/.exec(step.run);
+  assert.ok(script, 'lane selection script has an unexpected shape');
+  const lanes = yaml.load(step.env.LANES);
+  return eventName === script[1] ? lanes.filter(lane => !lane.os.startsWith(script[2])) : lanes;
+}
+
+test('CI runs the same packed installer on Linux, macOS, and Windows, without macOS on pull requests', () => {
   const source = load('.github/workflows/ci.yml');
+  const workflow = yaml.load(source);
+  assert.deepStrictEqual(packedInstallPlatforms(workflow, 'pull_request'), ['ubuntu-latest', 'windows-latest']);
+  for (const eventName of ['push', 'workflow_dispatch']) {
+    assert.deepStrictEqual(
+      packedInstallPlatforms(workflow, eventName),
+      ['ubuntu-latest', 'macos-latest', 'windows-latest'],
+      `${eventName} must run the packed installer on every platform`
+    );
+  }
   const lifecycle = jobBlock(source, 'packed-install-lifecycle', 'validate');
   assert.match(lifecycle, /needs:\s*pack-installer/);
   assert.match(lifecycle, /os:\s*\[ubuntu-latest, macos-latest, windows-latest\]/);
@@ -656,6 +690,27 @@ test('pull-request CI runs the same packed installer on Linux, macOS, and Window
   assert.match(lifecycle, /ECC_RELEASE_SHA256:\s*\$\{\{ needs\.pack-installer\.outputs\.package_sha256 \}\}/);
   assert.match(lifecycle, /node tests\/ci\/packed-artifact-lifecycle\.js/);
   assert.doesNotMatch(lifecycle, /\$\{\{\s*secrets\./);
+});
+
+test('CI test lanes skip macOS on pull requests and keep it on pushes and manual runs', () => {
+  const workflow = yaml.load(load('.github/workflows/ci.yml'));
+  assert.ok(Object.prototype.hasOwnProperty.call(workflow.on, 'workflow_dispatch'), 'manual runs must be available');
+  assert.strictEqual(workflow.jobs.test.needs, 'lanes');
+  assert.strictEqual(workflow.jobs.test.strategy.matrix.include, '${{ fromJSON(needs.lanes.outputs.test) }}');
+
+  const onPullRequest = selectedTestLanes(workflow, 'pull_request');
+  assert.strictEqual(onPullRequest.length, 9);
+  assert.deepStrictEqual([...new Set(onPullRequest.map(lane => lane.os))].sort(), ['ubuntu-latest', 'windows-latest']);
+
+  for (const eventName of ['push', 'workflow_dispatch']) {
+    const lanes = selectedTestLanes(workflow, eventName);
+    assert.strictEqual(lanes.length, 13, `${eventName} must run every lane`);
+    assert.deepStrictEqual(
+      lanes.filter(lane => lane.os === 'macos-latest').map(lane => `${lane.pm}/${lane.scope}`).sort(),
+      ['bun/pm', 'npm/full', 'pnpm/pm', 'yarn/pm'],
+      `${eventName} must run every macOS lane`
+    );
+  }
 });
 
 test('packed lifecycle invokes installed public bins, including setup help', () => {
